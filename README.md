@@ -26,26 +26,25 @@ protocol and the network protocol.
 ## Durability guarantees (phase 1)
 
 - With `Durability::Sync` (the default), `put` and `delete` return only after `fdatasync`.
+  `Durability::Buffered` skips it: faster, but recent writes can be lost on a power loss.
 - Every WAL record carries a CRC32 over its length and payload.
-- On open, a torn final record is cut off; damage anywhere else is reported as corruption.
-- After a failed write or fsync the log refuses further writes until it is reopened, because
-  Linux may already have dropped the dirty pages.
+- On open, a torn final record or a zero-filled tail is cut off, and a copy of any non-zero
+  bytes cut is saved as `wal.log.discarded-<offset>`. Damage that a crash cannot explain
+  (valid records after it) is reported as corruption and the log is left untouched.
+- A failed write or fsync is rolled back by truncating the log to its last acknowledged
+  record, because Linux may already have dropped the dirty pages. If the rollback fails too,
+  the log refuses further writes until it is reopened.
+- The directory and its files are created readable by their owner only, and symlinked
+  database files are refused.
 - An OS file lock stops two handles from writing the same database.
 
 ## Development
 
-Strata targets Linux (on Windows, use WSL2 and keep the repository inside the WSL file system).
+Strata targets Linux. On Windows, use WSL2 and keep the repository inside the WSL file system.
 
 ```bash
-cargo build
-cargo nextest run        # or: cargo test
-cargo clippy --all-targets -- -D warnings
-cargo fmt --check
+cargo build --workspace
+cargo test --workspace                       # or: cargo nextest run --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
 ```
-# Strata
-# Strata
-# Strata
-# Strata
-# Strata
-# Strata
-# Strata
