@@ -1,0 +1,13 @@
+[package]
+name = "strata-fs"
+description = "The file-system calls Strata's durability rests on: owner-only files, syncs of files and directories, and a hook that lets a simulation see every sync."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

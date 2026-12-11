@@ -1,0 +1,25 @@
+[package]
+name = "strata-storage"
+description = "Storage engine for Strata: an LSM-tree with a write-ahead log, SSTables and leveled compaction."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+crc32fast.workspace = true
+lz4_flex.workspace = true
+strata-fs.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "storage"
+harness = false
+
+[lints]
+workspace = true
