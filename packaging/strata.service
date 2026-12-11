@@ -1,0 +1,48 @@
+# systemd unit for a Strata node.
+#
+#   sudo useradd --system --home-dir /var/lib/strata --shell /usr/sbin/nologin strata
+#   sudo install -m 0755 strata strata-cli /usr/local/bin/
+#   sudo install -m 0644 packaging/strata.service /etc/systemd/system/
+#   sudo install -m 0640 -o root -g strata packaging/strata.env /etc/strata/strata.env
+#   sudo systemctl daemon-reload && sudo systemctl enable --now strata
+#
+# Settings live in /etc/strata/strata.env as STRATA_* variables, secrets included: the
+# file is readable by root and the strata group only.
+
+[Unit]
+Description=Strata key-value node
+Documentation=https://github.com/IrvinSegura/Strata
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=strata
+Group=strata
+EnvironmentFile=-/etc/strata/strata.env
+ExecStart=/usr/local/bin/strata
+# SIGTERM lets requests in progress finish; the data directory is then closed cleanly.
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+
+StateDirectory=strata strata-backups
+StateDirectoryMode=0750
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
