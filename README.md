@@ -69,7 +69,6 @@ los índices del log.</sub>
   - [Simulación determinista](#simulación-determinista)
   - [Caos con procesos reales](#caos-con-procesos-reales)
 - [Desarrollo](#desarrollo)
-- [Hoja de ruta](#hoja-de-ruta)
 - [Licencia](#licencia)
 
 ## Resumen
