@@ -1,0 +1,6 @@
+doc-valid-idents = ["SSTable", "SSTables", ".."]
+# Syncs go through strata_fs, which the simulation observes to model a power loss.
+disallowed-methods = [
+    { path = "std::fs::File::sync_all", reason = "use strata_fs::sync_all, which the simulation sees" },
+    { path = "std::fs::File::sync_data", reason = "use strata_fs::sync_data, which the simulation sees" },
+]

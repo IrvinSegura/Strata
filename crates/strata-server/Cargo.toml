@@ -1,0 +1,33 @@
+[package]
+name = "strata-server"
+description = "Strata node: serves the key-value API over the network, alone or as a Raft cluster member."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "strata"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+ring.workspace = true
+strata-fs.workspace = true
+strata-protocol.workspace = true
+strata-raft.workspace = true
+strata-storage.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+# The chaos test checks its history with the simulation's linearizability checker.
+strata-sim = { path = "../strata-sim" }
+tempfile.workspace = true
+
+[lints]
+workspace = true
