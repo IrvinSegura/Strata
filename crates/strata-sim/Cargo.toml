@@ -1,0 +1,22 @@
+[package]
+name = "strata-sim"
+description = "Deterministic simulation of a Strata cluster: simulated network and clock, fault injection and a linearizability checker."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "strata-sim"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+strata-fs.workspace = true
+strata-raft.workspace = true
+strata-server.workspace = true
+strata-storage.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
