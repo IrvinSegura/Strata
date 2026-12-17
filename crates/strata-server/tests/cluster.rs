@@ -163,12 +163,29 @@ impl TestCluster {
         self.run(id, listener);
     }
 
-    /// Waits until a running member leads and every running member follows it.
+    /// Running members that share the secret most running members use. The others
+    /// refuse a member with another secret, so it neither leads nor follows.
+    fn voters(&self) -> Vec<NodeId> {
+        let up = self.up();
+        let secret = |id: &NodeId| self.secrets.get(id);
+        let shared = |id: &NodeId| {
+            up.iter()
+                .filter(|other| secret(other) == secret(id))
+                .count()
+        };
+        up.iter()
+            .filter(|id| 2 * shared(id) > up.len())
+            .copied()
+            .collect()
+    }
+
+    /// Waits until a member leads and every other member that shares its secret
+    /// follows it.
     async fn leader(&self) -> NodeId {
         let deadline = Instant::now() + PATIENCE;
         loop {
             let statuses: Vec<_> = self
-                .up()
+                .voters()
                 .into_iter()
                 .map(|id| (id, self.node(id).status()))
                 .collect();
@@ -189,16 +206,70 @@ impl TestCluster {
         }
     }
 
+    /// Connects to member `id`, over TLS if the cluster uses it.
     async fn client(&self, id: NodeId) -> Client {
-        timeout(PATIENCE, Client::connect(self.addrs[&id].as_str()))
+        let mut options = ConnectOptions::new();
+        if let Some((_, tls)) = &self.tls {
+            options = options.tls(Arc::clone(tls));
+        }
+        timeout(PATIENCE, Client::connect_with(&self.addrs[&id], &options))
             .await
             .expect("connect timed out")
             .unwrap()
     }
 
-    /// Waits until member `id` has applied everything the leader has committed.
-    async fn caught_up(&self, id: NodeId, leader: NodeId) {
-        let commit = self.node(leader).status().commit;
+    /// Runs `request` with `client` until a leader answers it. Leadership can change
+    /// under load, when a member stalls longer than an election timeout: the member then
+    /// refuses the request, or cannot tell whether a write took effect. `client` then
+    /// reconnects to the new leader and `request` runs again, so it must be idempotent,
+    /// as gets, puts and deletes are.
+    async fn on_leader<T>(
+        &self,
+        client: &mut Client,
+        mut request: impl AsyncFnMut(&mut Client) -> Result<T, ClientError>,
+    ) -> T {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            match request(client).await {
+                Ok(answer) => return answer,
+                Err(
+                    err @ (ClientError::NotLeader { .. }
+                    | ClientError::Server {
+                        code: ErrorCode::Indeterminate,
+                        ..
+                    }),
+                ) => {
+                    assert!(Instant::now() < deadline, "no leader answered: {err:?}");
+                    sleep(Duration::from_millis(20)).await;
+                    *client = self.client(self.leader().await).await;
+                }
+                Err(err) => panic!("the request failed: {err:?}"),
+            }
+        }
+    }
+
+    /// Waits until member `id` has written a snapshot of more than `after` entries, and
+    /// returns the last entry it covers. Snapshots are written in the background, after
+    /// the entries they cover apply.
+    async fn snapshotted(&self, id: NodeId, after: u64) -> u64 {
+        let mut status = self.node(id).subscribe();
+        timeout(PATIENCE, status.wait_for(|status| status.snapshot > after))
+            .await
+            .unwrap_or_else(|_| panic!("node {id} took no snapshot past {after}"))
+            .unwrap()
+            .snapshot
+    }
+
+    /// Waits until member `id` has applied everything a running member knows to be
+    /// committed. Taking the highest commit index, rather than the leader's, keeps it
+    /// right after a leadership change: a new leader may not know of every commit yet.
+    async fn caught_up(&self, id: NodeId) {
+        let commit = self
+            .up()
+            .into_iter()
+            .map(|member| self.node(member).status().commit)
+            .max()
+            .unwrap_or_default();
         let mut status = self.node(id).subscribe();
         timeout(PATIENCE, status.wait_for(|status| status.applied >= commit))
             .await
@@ -223,20 +294,31 @@ async fn writes_on_the_leader_reach_every_member() {
     let leader = cluster.leader().await;
     let mut client = cluster.client(leader).await;
     for i in 0..20u32 {
-        client
-            .put(format!("k{i}").as_bytes(), &i.to_le_bytes())
-            .await
-            .unwrap();
+        let key = format!("k{i}");
+        cluster
+            .on_leader(&mut client, async |client| {
+                client.put(key.as_bytes(), &i.to_le_bytes()).await
+            })
+            .await;
     }
-    client.delete(b"k0").await.unwrap();
+    cluster
+        .on_leader(&mut client, async |client| client.delete(b"k0").await)
+        .await;
     assert_eq!(
-        client.get(b"k7").await.unwrap(),
+        cluster
+            .on_leader(&mut client, async |client| client.get(b"k7").await)
+            .await,
         Some(7u32.to_le_bytes().to_vec())
     );
-    assert_eq!(client.get(b"k0").await.unwrap(), None);
+    assert_eq!(
+        cluster
+            .on_leader(&mut client, async |client| client.get(b"k0").await)
+            .await,
+        None
+    );
 
     for id in cluster.up() {
-        cluster.caught_up(id, leader).await;
+        cluster.caught_up(id).await;
         let node = cluster.node(id);
         assert_eq!(
             db_get(node, b"k19"),
@@ -244,6 +326,37 @@ async fn writes_on_the_leader_reach_every_member() {
             "node {id}"
         );
         assert_eq!(db_get(node, b"k0"), None, "node {id}");
+    }
+    drop(client);
+    cluster.shut_down().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acknowledged_write_shows_in_the_status() {
+    // Frequent snapshots: the leader also starts snapshot jobs while it answers writes.
+    let cluster = TestCluster::start_with(3, Some((5, 0))).await;
+    let mut client = cluster.client(cluster.leader().await).await;
+    let applied = || {
+        cluster
+            .up()
+            .into_iter()
+            .map(|id| cluster.node(id).status().applied)
+            .max()
+            .unwrap_or_default()
+    };
+    for i in 0..200u32 {
+        let before = applied();
+        let key = format!("k{i}");
+        cluster
+            .on_leader(&mut client, async |client| {
+                client.put(key.as_bytes(), b"v").await
+            })
+            .await;
+        // The member that answered applied the write, and says so by then.
+        assert!(
+            applied() > before,
+            "write {i} acknowledged before its status"
+        );
     }
     drop(client);
     cluster.shut_down().await;
@@ -278,24 +391,33 @@ async fn followers_send_clients_to_the_leader() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_leader_keeps_acknowledged_writes_and_the_old_one_catches_up() {
     let mut cluster = TestCluster::start(3).await;
-    let first = cluster.leader().await;
+    let mut client = cluster.client(cluster.leader().await).await;
     cluster
-        .client(first)
-        .await
-        .put(b"before", b"1")
-        .await
-        .unwrap();
+        .on_leader(&mut client, async |client| {
+            client.put(b"before", b"1").await
+        })
+        .await;
+    drop(client);
 
+    // The write may have moved the leadership: stop whichever member leads now.
+    let first = cluster.leader().await;
     cluster.stop(first).await;
+    let mut client = cluster.client(cluster.leader().await).await;
+    assert_eq!(
+        cluster
+            .on_leader(&mut client, async |client| client.get(b"before").await)
+            .await,
+        Some(b"1".to_vec())
+    );
+    cluster
+        .on_leader(&mut client, async |client| client.put(b"after", b"2").await)
+        .await;
+
     let second = cluster.leader().await;
     assert_ne!(second, first);
-    let mut client = cluster.client(second).await;
-    assert_eq!(client.get(b"before").await.unwrap(), Some(b"1".to_vec()));
-    client.put(b"after", b"2").await.unwrap();
-
     cluster.restart(first).await;
     assert_eq!(cluster.leader().await, second);
-    cluster.caught_up(first, second).await;
+    cluster.caught_up(first).await;
     let node = cluster.node(first);
     assert_eq!(db_get(node, b"before"), Some(b"1".to_vec()));
     assert_eq!(db_get(node, b"after"), Some(b"2".to_vec()));
@@ -306,9 +428,13 @@ async fn a_new_leader_keeps_acknowledged_writes_and_the_old_one_catches_up() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_leader_without_a_majority_stops_taking_writes() {
     let mut cluster = TestCluster::start(3).await;
+    let mut client = cluster.client(cluster.leader().await).await;
+    cluster
+        .on_leader(&mut client, async |client| client.put(b"k", b"v").await)
+        .await;
+    // The write may have moved the leadership: cut off whichever member leads now.
     let leader = cluster.leader().await;
     let mut client = cluster.client(leader).await;
-    client.put(b"k", b"v").await.unwrap();
     for id in cluster.up() {
         if id != leader {
             cluster.stop(id).await;
@@ -368,7 +494,7 @@ async fn compare_and_set_is_decided_in_log_order_on_every_member() {
     drop(client);
 
     for id in cluster.up() {
-        cluster.caught_up(id, leader).await;
+        cluster.caught_up(id).await;
         assert_eq!(
             db_get(cluster.node(id), b"k"),
             Some(29u32.to_le_bytes().to_vec()),
@@ -390,7 +516,7 @@ async fn compare_and_set_is_decided_in_log_order_on_every_member() {
     );
     drop(client);
     for id in cluster.up() {
-        cluster.caught_up(id, leader).await;
+        cluster.caught_up(id).await;
         assert_eq!(
             db_get(cluster.node(id), b"k"),
             Some(29u32.to_le_bytes().to_vec()),
@@ -405,12 +531,7 @@ async fn a_cluster_restarted_from_disk_keeps_its_data() {
     let mut cluster = TestCluster::start(3).await;
     let leader = cluster.leader().await;
     let mut client = cluster.client(leader).await;
-    for i in 0..50u32 {
-        client
-            .put(format!("k{i}").as_bytes(), format!("v{i}").as_bytes())
-            .await
-            .unwrap();
-    }
+    put_many(&cluster, &mut client, 0..50).await;
     drop(client);
     for id in cluster.up() {
         cluster.stop(id).await;
@@ -421,8 +542,11 @@ async fn a_cluster_restarted_from_disk_keeps_its_data() {
     let leader = cluster.leader().await;
     let mut client = cluster.client(leader).await;
     for i in 0..50u32 {
+        let key = format!("k{i}");
         assert_eq!(
-            client.get(format!("k{i}").as_bytes()).await.unwrap(),
+            cluster
+                .on_leader(&mut client, async |client| client.get(key.as_bytes()).await)
+                .await,
             Some(format!("v{i}").into_bytes())
         );
     }
@@ -462,21 +586,24 @@ async fn a_joined_node_catches_up_and_a_removed_one_leaves() {
     let mut cluster = TestCluster::start(3).await;
     let leader = cluster.leader().await;
     let mut client = cluster.client(leader).await;
-    put_many(&mut client, 0..30).await;
+    put_many(&cluster, &mut client, 0..30).await;
 
     cluster.join(4).await;
     // A node waiting to be added takes no part: the cluster keeps its leader.
     assert!(cluster.node(4).members().is_empty());
     let addr = cluster.addrs[&4].clone();
     client.add_member(4, &addr).await.unwrap();
-    put_many(&mut client, 30..40).await;
-    cluster.caught_up(4, leader).await;
+    put_many(&cluster, &mut client, 30..40).await;
+    cluster.caught_up(4).await;
     check_many(cluster.node(4), 0..40);
     for id in 1..=4 {
         let members = cluster.node(id).members();
         assert_eq!(members.keys().copied().collect::<Vec<_>>(), [1, 2, 3, 4]);
         assert_eq!(members[&4], addr);
     }
+    // The writes may have moved the leadership.
+    let leader = cluster.leader().await;
+    client = cluster.client(leader).await;
     let status: BTreeMap<_, _> = client.status().await.unwrap().into_iter().collect();
     assert_eq!(status["role"], "leader");
     assert!(status["members"].contains(&format!("4={addr}")));
@@ -501,10 +628,10 @@ async fn a_joined_node_catches_up_and_a_removed_one_leaves() {
 
     client.remove_member(follower).await.unwrap();
     cluster.stop(follower).await;
-    put_many(&mut client, 40..60).await;
+    put_many(&cluster, &mut client, 40..60).await;
     for id in cluster.up() {
         assert!(!cluster.node(id).members().contains_key(&follower));
-        cluster.caught_up(id, leader).await;
+        cluster.caught_up(id).await;
         check_many(cluster.node(id), 0..60);
     }
     drop(client);
@@ -519,24 +646,16 @@ async fn members_with_another_secret_are_refused() {
         (3, b"wrong".to_vec()),
     ]);
     let cluster = TestCluster::start_with_secrets(3, None, secrets).await;
-    let deadline = Instant::now() + PATIENCE;
-    let leader = loop {
-        if let Some(id) = [1, 2]
-            .into_iter()
-            .find(|&id| cluster.node(id).status().role == Role::Leader)
-        {
-            break id;
-        }
-        assert!(Instant::now() < deadline, "nodes 1 and 2 elected no leader");
-        sleep(Duration::from_millis(20)).await;
-    };
+    // Nodes 1 and 2 elect one of them; node 3 takes no part.
+    let leader = cluster.leader().await;
     let mut client = cluster.client(leader).await;
-    put_many(&mut client, 0..10).await;
+    put_many(&cluster, &mut client, 0..10).await;
     drop(client);
     sleep(Duration::from_millis(300)).await;
     let outsider = cluster.node(3).status();
     assert_eq!(outsider.applied, 0, "{outsider:?}");
     assert_ne!(outsider.role, Role::Leader);
+    assert_ne!(outsider.leader, Some(leader), "{outsider:?}");
     cluster.shut_down().await;
 }
 
@@ -573,7 +692,7 @@ async fn members_talk_over_tls_with_a_shared_secret() {
         snapshots: None,
         joined: BTreeSet::new(),
         secrets: (1..=3).map(|id| (id, b"shared".to_vec())).collect(),
-        tls: Some((server, Arc::clone(&client))),
+        tls: Some((server, client)),
     };
     for (id, listener) in listeners {
         let dir = tempfile::tempdir().unwrap();
@@ -581,25 +700,25 @@ async fn members_talk_over_tls_with_a_shared_secret() {
         cluster.run(id, listener);
     }
     let leader = cluster.leader().await;
-    let options = ConnectOptions::new().tls(client);
-    let mut client = Client::connect_with(&cluster.addrs[&leader], &options)
-        .await
-        .unwrap();
-    put_many(&mut client, 0..20).await;
+    let mut client = cluster.client(leader).await;
+    put_many(&cluster, &mut client, 0..20).await;
     for id in cluster.up() {
-        cluster.caught_up(id, leader).await;
+        cluster.caught_up(id).await;
         check_many(cluster.node(id), 0..20);
     }
     drop(client);
     cluster.shut_down().await;
 }
 
-async fn put_many(client: &mut Client, range: std::ops::Range<u32>) {
+/// Puts `k{i}` = `v{i}` for every `i` in `range`, through the leader.
+async fn put_many(cluster: &TestCluster, client: &mut Client, range: std::ops::Range<u32>) {
     for i in range {
-        client
-            .put(format!("k{i}").as_bytes(), format!("v{i}").as_bytes())
-            .await
-            .unwrap();
+        let (key, value) = (format!("k{i}"), format!("v{i}"));
+        cluster
+            .on_leader(client, async |client| {
+                client.put(key.as_bytes(), value.as_bytes()).await
+            })
+            .await;
     }
 }
 
@@ -618,30 +737,36 @@ fn check_many(node: &Node, range: std::ops::Range<u32>) {
 async fn a_member_behind_the_compacted_log_catches_up_from_a_snapshot() {
     // A snapshot every 10 entries, and the log compacted right up to it.
     let mut cluster = TestCluster::start_with(3, Some((10, 0))).await;
+    let mut client = cluster.client(cluster.leader().await).await;
+    put_many(&cluster, &mut client, 0..5).await;
+    // The writes may have moved the leadership: leave a follower of the current leader
+    // behind, and keep the client off it.
     let leader = cluster.leader().await;
     let behind = cluster.up().into_iter().find(|&id| id != leader).unwrap();
-    let mut client = cluster.client(leader).await;
-    put_many(&mut client, 0..5).await;
-    cluster.caught_up(behind, leader).await;
+    client = cluster.client(leader).await;
+    cluster.caught_up(behind).await;
     let applied_at_stop = cluster.node(behind).status().applied;
     cluster.stop(behind).await;
 
-    put_many(&mut client, 5..60).await;
+    put_many(&cluster, &mut client, 5..60).await;
     // Overwrites and deletes, so loading the snapshot must change existing keys.
-    client.put(b"k1", b"changed").await.unwrap();
-    client.delete(b"k2").await.unwrap();
-    let mut status = cluster.node(leader).subscribe();
-    let snapshot = timeout(
-        PATIENCE,
-        status.wait_for(|status| status.snapshot > applied_at_stop + 10),
-    )
-    .await
-    .expect("the leader took no snapshot")
-    .unwrap()
-    .snapshot;
+    cluster
+        .on_leader(&mut client, async |client| {
+            client.put(b"k1", b"changed").await
+        })
+        .await;
+    cluster
+        .on_leader(&mut client, async |client| client.delete(b"k2").await)
+        .await;
+    // Both running members compact their logs past what it holds, so whichever leads
+    // when it comes back can only send it a snapshot.
+    let mut snapshot = u64::MAX;
+    for id in cluster.up() {
+        snapshot = snapshot.min(cluster.snapshotted(id, applied_at_stop + 10).await);
+    }
 
     cluster.restart(behind).await;
-    cluster.caught_up(behind, leader).await;
+    cluster.caught_up(behind).await;
     let node = cluster.node(behind);
     // The entries it missed are gone from every log: it can only have the snapshot.
     assert!(node.status().snapshot >= snapshot, "{:?}", node.status());
@@ -651,8 +776,8 @@ async fn a_member_behind_the_compacted_log_catches_up_from_a_snapshot() {
     assert_eq!(db_get(node, b"k2"), None);
 
     // It keeps replicating normally afterwards.
-    put_many(&mut client, 60..70).await;
-    cluster.caught_up(behind, leader).await;
+    put_many(&cluster, &mut client, 60..70).await;
+    cluster.caught_up(behind).await;
     check_many(cluster.node(behind), 60..70);
     drop(client);
     cluster.shut_down().await;
@@ -663,12 +788,14 @@ async fn a_cluster_with_compacted_logs_restarts_with_its_data() {
     let mut cluster = TestCluster::start_with(3, Some((7, 2))).await;
     let leader = cluster.leader().await;
     let mut client = cluster.client(leader).await;
-    put_many(&mut client, 0..50).await;
-    client.delete(b"k10").await.unwrap();
+    put_many(&cluster, &mut client, 0..50).await;
+    cluster
+        .on_leader(&mut client, async |client| client.delete(b"k10").await)
+        .await;
     drop(client);
     for id in cluster.up() {
-        cluster.caught_up(id, leader).await;
-        assert!(cluster.node(id).status().snapshot > 0, "node {id}");
+        cluster.caught_up(id).await;
+        cluster.snapshotted(id, 0).await;
     }
     for id in cluster.up() {
         cluster.stop(id).await;
@@ -678,14 +805,22 @@ async fn a_cluster_with_compacted_logs_restarts_with_its_data() {
     }
     let leader = cluster.leader().await;
     let mut client = cluster.client(leader).await;
-    put_many(&mut client, 50..55).await;
+    put_many(&cluster, &mut client, 50..55).await;
     for i in (0..55u32).filter(|&i| i != 10) {
+        let key = format!("k{i}");
         assert_eq!(
-            client.get(format!("k{i}").as_bytes()).await.unwrap(),
+            cluster
+                .on_leader(&mut client, async |client| client.get(key.as_bytes()).await)
+                .await,
             Some(format!("v{i}").into_bytes())
         );
     }
-    assert_eq!(client.get(b"k10").await.unwrap(), None);
+    assert_eq!(
+        cluster
+            .on_leader(&mut client, async |client| client.get(b"k10").await)
+            .await,
+        None
+    );
     drop(client);
     cluster.shut_down().await;
 }

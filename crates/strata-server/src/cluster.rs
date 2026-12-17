@@ -473,9 +473,12 @@ impl Driver {
             .clone()
             .unwrap_or_else(|| "the node is stopping".to_owned());
         let outcomes = self.replica.fail_pending(&ClusterError::Stopped(message));
+        // The whole state, not only the failure: a failed iteration may have applied
+        // writes it answers now, and was never published.
+        let mut status = self.replica.status();
+        status.failure.clone_from(&failure);
+        self.status.send_replace(status);
         self.resolve(outcomes);
-        self.status
-            .send_modify(|status| status.failure.clone_from(&failure));
         if let Some(task) = self.snapshot_task.take() {
             task.cancel.store(true, Ordering::Relaxed);
             let _ = task.thread.join();
@@ -574,10 +577,17 @@ impl Driver {
             let members = &self.members;
             self.peers.retain(|id, _| members.contains_key(id));
         }
+        // Published before the replies, so a client that sees its request finished also
+        // sees the state that finished it.
+        self.publish_status();
         self.resolve(ready.outcomes);
         if let Some(job) = ready.snapshot {
             self.spawn_snapshot(job)?;
         }
+        Ok(())
+    }
+
+    fn publish_status(&self) {
         let status = self.replica.status();
         self.status.send_if_modified(|current| {
             if *current == status {
@@ -587,7 +597,6 @@ impl Driver {
                 true
             }
         });
-        Ok(())
     }
 
     /// The queue of the connection to `peer`, opened if needed. `None` if its address is
