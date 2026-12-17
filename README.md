@@ -416,7 +416,7 @@ las tablas de líneas, así que [`cargo flamegraph`](https://github.com/flamegra
 | CLI | clap con variables de entorno |
 | Observabilidad | tracing, métricas en formato Prometheus servidas a mano |
 | Pruebas | proptest, criterion, rcgen, simulación determinista y verificador de linealizabilidad propios |
-| Entrega | Docker multi-etapa, systemd, GitHub Actions (CI, simulación, MSRV y releases), Dependabot |
+| Entrega | Docker multi-etapa, systemd, GitHub Actions (CI, simulación, MSRV y releases) |
 
 ## Arquitectura
 
