@@ -332,6 +332,37 @@ async fn writes_on_the_leader_reach_every_member() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acknowledged_write_shows_in_the_status() {
+    // Frequent snapshots: the leader also starts snapshot jobs while it answers writes.
+    let cluster = TestCluster::start_with(3, Some((5, 0))).await;
+    let mut client = cluster.client(cluster.leader().await).await;
+    let applied = || {
+        cluster
+            .up()
+            .into_iter()
+            .map(|id| cluster.node(id).status().applied)
+            .max()
+            .unwrap_or_default()
+    };
+    for i in 0..200u32 {
+        let before = applied();
+        let key = format!("k{i}");
+        cluster
+            .on_leader(&mut client, async |client| {
+                client.put(key.as_bytes(), b"v").await
+            })
+            .await;
+        // The member that answered applied the write, and says so by then.
+        assert!(
+            applied() > before,
+            "write {i} acknowledged before its status"
+        );
+    }
+    drop(client);
+    cluster.shut_down().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn followers_send_clients_to_the_leader() {
     let cluster = TestCluster::start(3).await;
     let leader = cluster.leader().await;
